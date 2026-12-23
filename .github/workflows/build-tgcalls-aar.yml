@@ -1,0 +1,261 @@
+name: Build tgcalls-android.aar
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "native/tgcalls-android/**"
+      - ".github/workflows/build-tgcalls-aar.yml"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "GitHub Release tag to publish tgcalls-android.aar to (leave empty to only upload artifact)"
+        required: false
+        default: "tgcalls-aar-v1"
+
+permissions:
+  contents: write
+
+env:
+  TGX_COMMIT: "ec7971cf821afc81822eb6e1bfb8d2e668f44e8a"
+  OPENSSL_TAG: "openssl-3.4.1"
+  NDK_VERSION: "28.0.13004108"
+  CMAKE_VERSION: "3.22.1"
+
+jobs:
+  build-aar:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Android NDK & CMake
+        run: |
+          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses >/dev/null || true
+          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager \
+            "ndk;${NDK_VERSION}" \
+            "cmake;${CMAKE_VERSION}" \
+            "platforms;android-35" \
+            "build-tools;35.0.0"
+
+      - name: Checkout pinned TGX-Android/Telegram-X & tgcalls submodules
+        run: |
+          mkdir -p /tmp/tgx-build
+          git clone --filter=blob:none --no-checkout https://github.com/TGX-Android/Telegram-X.git /tmp/tgx-build/Telegram-X
+          cd /tmp/tgx-build/Telegram-X
+          git checkout "${TGX_COMMIT}"
+          git submodule update --init --depth 1 \
+            app/jni/third_party/opus \
+            app/jni/third_party/libyuv \
+            app/jni/third_party/libvpx \
+            app/jni/third_party/ffmpeg \
+            app/jni/tgvoip/third_party/libsrtp \
+            app/jni/tgvoip/third_party/openh264 \
+            app/jni/tgvoip/third_party/abseil-cpp \
+            app/jni/tgvoip/third_party/webrtc \
+            app/jni/tgvoip/third_party/tgcalls \
+            app/jni/tgvoip/third_party/rnnoise \
+            app/jni/tgvoip/third_party/webrtc_deps/third_party
+          # Fetch Opus DRED DNN headers (dnn/fargan_data.h, etc.) expected by opus/CMakeLists.txt
+          cd /tmp/tgx-build/Telegram-X/app/jni/third_party/opus
+          MODEL_HASH=$(grep -oE 'dnn/download_model\.sh "[^"]+"' autogen.sh | sed -E 's/.*"([^"]+)"/\1/')
+          if [ -n "$MODEL_HASH" ]; then
+            bash dnn/download_model.sh "$MODEL_HASH"
+          fi
+
+      - name: Restore prebuilt OpenSSL, libvpx & FFmpeg cache
+        id: prebuilt-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/tgx-build/prebuilts
+          key: tgcalls-prebuilts-v3-${{ env.TGX_COMMIT }}-${{ env.OPENSSL_TAG }}-${{ env.NDK_VERSION }}
+
+      - name: Build static OpenSSL (arm64-v8a & armeabi-v7a)
+        if: steps.prebuilt-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          NDK="$ANDROID_HOME/ndk/${NDK_VERSION}"
+          TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64"
+          export ANDROID_NDK_ROOT="$NDK"
+          export PATH="$TOOLCHAIN/bin:$PATH"
+
+          git clone --depth 1 --branch "${OPENSSL_TAG}" https://github.com/openssl/openssl.git /tmp/tgx-build/openssl-src
+
+          for ABI in arm64-v8a armeabi-v7a; do
+            OUT="/tmp/tgx-build/prebuilts/openssl/${ABI}"
+            BUILD="/tmp/tgx-build/openssl-build-${ABI}"
+            rm -rf "$BUILD" "$OUT"
+            mkdir -p "$BUILD" "$OUT"
+            cd "$BUILD"
+            if [ "$ABI" = "arm64-v8a" ]; then
+              TARGET="android-arm64"
+            else
+              TARGET="android-arm"
+            fi
+            /tmp/tgx-build/openssl-src/Configure "$TARGET" \
+              -D__ANDROID_API__=24 \
+              no-shared no-tests no-ui-console no-stdio \
+              --prefix="$OUT"
+            make -j"$(nproc)" build_libs
+            make install_dev
+          done
+
+      - name: Build static libvpx (arm64-v8a & armeabi-v7a)
+        if: steps.prebuilt-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          NDK="$ANDROID_HOME/ndk/${NDK_VERSION}"
+          TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64"
+          export PATH="$TOOLCHAIN/bin:$PATH"
+          VPX_SRC="/tmp/tgx-build/Telegram-X/app/jni/third_party/libvpx"
+
+          for ABI in arm64-v8a armeabi-v7a; do
+            OUT="/tmp/tgx-build/prebuilts/libvpx/${ABI}"
+            BUILD="/tmp/tgx-build/libvpx-build-${ABI}"
+            rm -rf "$BUILD" "$OUT"
+            mkdir -p "$BUILD" "$OUT"
+            cd "$BUILD"
+            if [ "$ABI" = "arm64-v8a" ]; then
+              TARGET="arm64-android-gcc"
+              CC="aarch64-linux-android24-clang"
+              CXX="aarch64-linux-android24-clang++"
+              AS="aarch64-linux-android24-clang"
+            else
+              TARGET="armv7-android-gcc"
+              CC="armv7a-linux-androideabi24-clang"
+              CXX="armv7a-linux-androideabi24-clang++"
+              AS="armv7a-linux-androideabi24-clang"
+            fi
+            CC="$CC" CXX="$CXX" AS="$AS" AR="llvm-ar" LD="ld.lld" STRIP="llvm-strip" NM="llvm-nm" \
+              "$VPX_SRC/configure" \
+              --target="$TARGET" \
+              --prefix="$OUT" \
+              --disable-examples \
+              --disable-tools \
+              --disable-docs \
+              --disable-unit-tests \
+              --enable-pic \
+              --enable-vp8 \
+              --enable-vp9 \
+              --enable-realtime-only \
+              --enable-static \
+              --disable-shared \
+              --as=auto
+            make -j"$(nproc)"
+            make install
+          done
+
+      - name: Build minimal static FFmpeg (avcodec + avutil for WebRTC H.264)
+        if: steps.prebuilt-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          NDK="$ANDROID_HOME/ndk/${NDK_VERSION}"
+          TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64"
+          export PATH="$TOOLCHAIN/bin:$PATH"
+          FFMPEG_SRC="/tmp/tgx-build/Telegram-X/app/jni/third_party/ffmpeg"
+
+          for ABI in arm64-v8a armeabi-v7a; do
+            OUT="/tmp/tgx-build/prebuilts/ffmpeg/${ABI}"
+            BUILD="/tmp/tgx-build/ffmpeg-build-${ABI}"
+            rm -rf "$BUILD" "$OUT"
+            mkdir -p "$BUILD" "$OUT"
+            cd "$BUILD"
+            if [ "$ABI" = "arm64-v8a" ]; then
+              ARCH="aarch64"
+              CC="aarch64-linux-android24-clang"
+              EXTRA_CFLAGS="-O3 -fPIC"
+            else
+              ARCH="arm"
+              CC="armv7a-linux-androideabi24-clang"
+              EXTRA_CFLAGS="-O3 -fPIC -march=armv7-a -mfpu=neon -mfloat-abi=softfp"
+            fi
+            "$FFMPEG_SRC/configure" \
+              --prefix="$OUT" \
+              --target-os=android \
+              --arch="$ARCH" \
+              --enable-cross-compile \
+              --cc="$CC" \
+              --ar="llvm-ar" \
+              --nm="llvm-nm" \
+              --ranlib="llvm-ranlib" \
+              --strip="llvm-strip" \
+              --extra-cflags="$EXTRA_CFLAGS" \
+              --enable-static \
+              --disable-shared \
+              --disable-programs \
+              --disable-doc \
+              --disable-network \
+              --disable-avdevice \
+              --disable-swresample \
+              --disable-swscale \
+              --disable-avfilter \
+              --disable-everything \
+              --enable-decoder=h264 \
+              --enable-parser=h264 \
+              --enable-pic \
+              --disable-vulkan
+            make -j"$(nproc)"
+            make install
+          done
+
+      - name: Save prebuilt OpenSSL, libvpx & FFmpeg cache
+        if: steps.prebuilt-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: /tmp/tgx-build/prebuilts
+          key: tgcalls-prebuilts-v3-${{ env.TGX_COMMIT }}-${{ env.OPENSSL_TAG }}-${{ env.NDK_VERSION }}
+
+      - name: Build tgcalls-android.aar via Gradle
+        run: |
+          set -euo pipefail
+          cd native/tgcalls-android
+          gradle --version || true
+          # Install Gradle 8.11.1 if system gradle is older
+          curl -sSL https://services.gradle.org/distributions/gradle-8.11.1-bin.zip -o /tmp/gradle.zip
+          unzip -q /tmp/gradle.zip -d /tmp/gradle-dist
+          /tmp/gradle-dist/gradle-8.11.1/bin/gradle assembleRelease \
+            -PtgxRoot=/tmp/tgx-build/Telegram-X \
+            -PprebuiltRoot=/tmp/tgx-build/prebuilts \
+            -PndkVersion="${NDK_VERSION}" \
+            --no-daemon --stacktrace
+
+      - name: Verify 16 KB ELF alignment & inspect AAR contents
+        run: |
+          set -euo pipefail
+          AAR="native/tgcalls-android/build/outputs/aar/tgcalls-android-release.aar"
+          cp "$AAR" /tmp/tgcalls-android.aar
+          mkdir -p /tmp/aar-check
+          unzip -q /tmp/tgcalls-android.aar -d /tmp/aar-check
+          ls -lh /tmp/aar-check/jni/arm64-v8a/libtgcallsjni.so
+          ls -lh /tmp/aar-check/jni/armeabi-v7a/libtgcallsjni.so
+          ALIGN=$(readelf -lW /tmp/aar-check/jni/arm64-v8a/libtgcallsjni.so | awk '/LOAD/{print $NF}' | sort -u)
+          echo "arm64-v8a LOAD alignments: $ALIGN"
+          echo "$ALIGN" | grep -q "0x4000"
+          for ABI in arm64-v8a armeabi-v7a; do
+            SO="/tmp/aar-check/jni/${ABI}/libtgcallsjni.so"
+            echo "Verifying exported JNI camera symbol in ${ABI}..."
+            readelf --dyn-syms -W "$SO" | grep -q "Java_org_telegram_messenger_voip_VideoCapturerDevice_nativeGetJavaVideoCapturerObserver"
+          done
+
+      - name: Publish to GitHub Release (if release_tag set)
+        if: (github.event_name == 'push') || (inputs.release_tag != '')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ inputs.release_tag || 'tgcalls-aar-v1' }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" /tmp/tgcalls-android.aar --clobber
+          else
+            gh release create "$TAG" /tmp/tgcalls-android.aar \
+              --title "tgcalls-android.aar (${TAG})" \
+              --notes "Prebuilt official TGX-Android/tgcalls + WebRTC M159 AAR (arm64-v8a + armeabi-v7a, 16 KB ELF aligned). TGX commit: ${TGX_COMMIT}, OpenSSL: ${OPENSSL_TAG}, NDK: ${NDK_VERSION}."
+          fi

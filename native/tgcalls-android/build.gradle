@@ -1,0 +1,92 @@
+plugins {
+    id 'com.android.library' version '8.7.3'
+}
+
+def tgxRootProp = providers.gradleProperty("tgxRoot").orNull ?: System.getenv("TGX_ROOT")
+if (!tgxRootProp) {
+    throw new GradleException("Set -PtgxRoot=/path/to/Telegram-X or TGX_ROOT env var before building tgcalls-android.aar")
+}
+def tgxRoot = file(tgxRootProp)
+def webrtcDir = new File(tgxRoot, "app/jni/tgvoip/third_party/webrtc")
+def webrtcDepsDir = new File(tgxRoot, "app/jni/tgvoip/third_party/webrtc_deps")
+def tgxThirdpartyWebrtc = new File(tgxRoot, "thirdparty/WebRTC/src/java")
+
+def prebuiltRootProp = providers.gradleProperty("prebuiltRoot").orNull ?: System.getenv("PREBUILT_ROOT")
+if (!prebuiltRootProp) {
+    throw new GradleException("Set -PprebuiltRoot=/path/to/prebuilts or PREBUILT_ROOT env var")
+}
+
+android {
+    namespace = "com.imtelega.tgcalls"
+    compileSdk = 35
+    ndkVersion = providers.gradleProperty("ndkVersion").orNull ?: "28.0.13004108"
+
+    defaultConfig {
+        minSdk = 24
+        consumerProguardFiles "consumer-rules.pro"
+
+        ndk {
+            abiFilters "arm64-v8a", "armeabi-v7a"
+        }
+
+        externalNativeBuild {
+            cmake {
+                cppFlags "-std=c++20"
+                arguments(
+                    "-DANDROID_STL=c++_static",
+                    "-DTGX_ROOT=${tgxRoot.absolutePath}",
+                    "-DPREBUILT_ROOT=${file(prebuiltRootProp).absolutePath}",
+                    "-DCMAKE_BUILD_TYPE=Release"
+                )
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled = false
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    externalNativeBuild {
+        cmake {
+            path "src/main/cpp/CMakeLists.txt"
+            version "3.22.1"
+        }
+    }
+
+    sourceSets {
+        main {
+            java.srcDirs += [
+                new File(webrtcDir, "rtc_base/java/src"),
+                new File(webrtcDir, "sdk/android/api"),
+                new File(webrtcDir, "sdk/android/src/java"),
+                new File(webrtcDir, "generated/java"),
+                new File(webrtcDepsDir, "third_party/jni_zero/java/src"),
+                tgxThirdpartyWebrtc
+            ]
+        }
+    }
+
+    lint {
+        abortOnError = false
+    }
+}
+
+tasks.withType(JavaCompile).configureEach {
+    exclude(
+        "org/jni_zero/JniResetterRule.java",
+        "org/webrtc/Dav1dDecoder.java",
+        "org/webrtc/LibaomAv1Encoder.java"
+    )
+    options.compilerArgs.addAll(["-Xlint:-rawtypes", "-Xlint:-cast", "-Xlint:-deprecation"])
+}
+
+dependencies {
+    implementation "androidx.annotation:annotation:1.9.1"
+}
